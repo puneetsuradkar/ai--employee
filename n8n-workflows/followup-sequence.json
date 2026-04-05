@@ -1,0 +1,152 @@
+{
+  "name": "NeetAI — Follow-Up Sequence Workflow",
+  "description": "Runs daily at 9 AM. Finds conversations with no reply in 24h/72h/7d and sends the appropriate follow-up message via WhatsApp.",
+  "nodes": [
+    {
+      "id": "schedule",
+      "name": "Daily Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "position": [0, 0],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 9 * * 1-6" }]
+        },
+        "notes": "Runs Monday–Saturday at 9:00 AM. Adjust timezone in n8n settings."
+      }
+    },
+    {
+      "id": "find-followup-1",
+      "name": "Find Day-1 Followups (24h no reply)",
+      "type": "n8n-nodes-base.supabase",
+      "position": [200, -100],
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "conversations",
+        "filterType": "manual",
+        "filters": {
+          "conditions": [
+            { "keyName": "status", "keyValue": "active" },
+            { "keyName": "followup_count", "keyValue": "0" }
+          ]
+        },
+        "notes": "Add date filter: last_message_at < NOW() - INTERVAL '24 hours' via Supabase RPC or raw SQL"
+      }
+    },
+    {
+      "id": "find-followup-3",
+      "name": "Find Day-3 Followups (72h no reply)",
+      "type": "n8n-nodes-base.supabase",
+      "position": [200, 0],
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "conversations",
+        "filterType": "manual",
+        "filters": {
+          "conditions": [
+            { "keyName": "status", "keyValue": "active" },
+            { "keyName": "followup_count", "keyValue": "1" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "find-followup-7",
+      "name": "Find Day-7 Followups (7 days no reply)",
+      "type": "n8n-nodes-base.supabase",
+      "position": [200, 100],
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "conversations",
+        "filterType": "manual",
+        "filters": {
+          "conditions": [
+            { "keyName": "status", "keyValue": "active" },
+            { "keyName": "followup_count", "keyValue": "2" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "send-day1",
+      "name": "Send Day-1 Follow-up",
+      "type": "n8n-nodes-base.code",
+      "position": [500, -100],
+      "parameters": {
+        "jsCode": "const conversations = $input.all();\nconst results = [];\n\nfor (const conv of conversations) {\n  const name = conv.json.contact_name || 'there';\n  const message = `Hi ${name}! 👋 Just checking in — did you get a chance to look at what we discussed?\\n\\nI'm still here to help and happy to answer any questions. What would you like to know?`;\n  \n  results.push({\n    json: {\n      phone: conv.json.contact_number,\n      conversationId: conv.json.id,\n      message,\n      followupDay: 1\n    }\n  });\n}\n\nreturn results;"
+      }
+    },
+    {
+      "id": "send-day3",
+      "name": "Send Day-3 Follow-up",
+      "type": "n8n-nodes-base.code",
+      "position": [500, 0],
+      "parameters": {
+        "jsCode": "const conversations = $input.all();\nconst results = [];\n\nfor (const conv of conversations) {\n  const name = conv.json.contact_name || 'there';\n  const message = `Hi ${name}! 😊 I wanted to follow up one more time.\\n\\nWe've helped several clients in your situation recently and the results have been great.\\n\\nWould you like to book a quick 15-minute call to explore how we can help you specifically? No pressure at all!`;\n  \n  results.push({\n    json: {\n      phone: conv.json.contact_number,\n      conversationId: conv.json.id,\n      message,\n      followupDay: 3\n    }\n  });\n}\n\nreturn results;"
+      }
+    },
+    {
+      "id": "send-day7",
+      "name": "Send Day-7 Final Follow-up",
+      "type": "n8n-nodes-base.code",
+      "position": [500, 100],
+      "parameters": {
+        "jsCode": "const conversations = $input.all();\nconst results = [];\n\nfor (const conv of conversations) {\n  const name = conv.json.contact_name || 'there';\n  const message = `Hi ${name}! This is my last follow-up — I don't want to bother you.\\n\\nIf you're still interested, I'm here and happy to help. If the timing isn't right, no worries at all!\\n\\nWishing you all the best 🙏`;\n  \n  results.push({\n    json: {\n      phone: conv.json.contact_number,\n      conversationId: conv.json.id,\n      message,\n      followupDay: 7,\n      markDead: true\n    }\n  });\n}\n\nreturn results;"
+      }
+    },
+    {
+      "id": "whatsapp-send",
+      "name": "Send via WhatsApp API",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [750, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.interakt.ai/v1/public/message/",
+        "headers": {
+          "entries": [
+            { "name": "Authorization", "value": "Basic {{ $env.INTERAKT_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "json",
+          "jsonObject": {
+            "countryCode": "+91",
+            "phoneNumber": "={{ $json.phone.replace('+91','') }}",
+            "type": "Text",
+            "data": { "message": "={{ $json.message }}" }
+          }
+        }
+      }
+    },
+    {
+      "id": "update-followup-count",
+      "name": "Update Follow-up Count in DB",
+      "type": "n8n-nodes-base.supabase",
+      "position": [950, 0],
+      "parameters": {
+        "operation": "update",
+        "tableId": "conversations",
+        "filters": {
+          "conditions": [{ "keyName": "id", "keyValue": "={{ $json.conversationId }}" }]
+        },
+        "fields": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "followup_count": "={{ $json.followupDay }}",
+            "status": "={{ $json.markDead ? 'dead' : 'active' }}"
+          }
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Schedule Trigger": { "main": [["Find Day-1 Followups (24h no reply)", "Find Day-3 Followups (72h no reply)", "Find Day-7 Followups (7 days no reply)"]] },
+    "Find Day-1 Followups (24h no reply)": { "main": [["Send Day-1 Follow-up"]] },
+    "Find Day-3 Followups (72h no reply)": { "main": [["Send Day-3 Follow-up"]] },
+    "Find Day-7 Followups (7 days no reply)": { "main": [["Send Day-7 Final Follow-up"]] },
+    "Send Day-1 Follow-up": { "main": [["Send via WhatsApp API"]] },
+    "Send Day-3 Follow-up": { "main": [["Send via WhatsApp API"]] },
+    "Send Day-7 Final Follow-up": { "main": [["Send via WhatsApp API"]] },
+    "Send via WhatsApp API": { "main": [["Update Follow-up Count in DB"]] }
+  }
+}

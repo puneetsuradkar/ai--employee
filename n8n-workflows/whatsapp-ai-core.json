@@ -1,0 +1,232 @@
+{
+  "name": "NeetAI — WhatsApp AI Core Workflow",
+  "description": "Main workflow: receives WhatsApp webhook → loads conversation history → calls OpenAI → saves response → sends back via WhatsApp API. Handles lead qualification and CRM push.",
+  "nodes": [
+    {
+      "id": "webhook-trigger",
+      "name": "WhatsApp Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "position": [0, 0],
+      "parameters": {
+        "path": "whatsapp-inbound",
+        "httpMethod": "POST",
+        "responseMode": "responseNode",
+        "notes": "Interakt/360dialog sends all inbound messages here. Configure this URL as your webhook in the WhatsApp API provider dashboard."
+      }
+    },
+    {
+      "id": "extract-data",
+      "name": "Extract Message Data",
+      "type": "n8n-nodes-base.code",
+      "position": [200, 0],
+      "parameters": {
+        "jsCode": "// Extract relevant fields from the WhatsApp webhook payload\n// Adjust field paths based on your provider (Interakt vs 360dialog vs Twilio)\nconst body = $input.first().json;\n\n// For Interakt format:\nconst senderPhone = body?.data?.message?.from || body?.from || 'unknown';\nconst messageText = body?.data?.message?.message?.text || body?.text || '';\nconst contactName = body?.data?.message?.contactName || '';\n\n// Map to the correct client based on the WhatsApp number receiving this webhook\n// In production: look up in Supabase by the 'to' field\nconst clientId = process.env.DEFAULT_CLIENT_ID || 'YOUR_CLIENT_UUID_HERE';\n\nreturn [{\n  json: {\n    senderPhone,\n    messageText,\n    contactName,\n    clientId,\n    timestamp: new Date().toISOString(),\n  }\n}];"
+      }
+    },
+    {
+      "id": "get-or-create-conversation",
+      "name": "Get or Create Conversation",
+      "type": "n8n-nodes-base.supabase",
+      "position": [400, 0],
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "conversations",
+        "filterType": "manual",
+        "matchType": "allFilters",
+        "filters": {
+          "conditions": [
+            { "keyName": "contact_number", "keyValue": "={{ $json.senderPhone }}" },
+            { "keyName": "client_id", "keyValue": "={{ $json.clientId }}" }
+          ]
+        },
+        "limit": 1,
+        "notes": "If no conversation exists, the next node will create one"
+      }
+    },
+    {
+      "id": "upsert-conversation",
+      "name": "Create Conversation if New",
+      "type": "n8n-nodes-base.code",
+      "position": [600, 0],
+      "parameters": {
+        "jsCode": "const conversations = $('Get or Create Conversation').all();\nconst extracted = $('Extract Message Data').first().json;\n\nif (conversations.length > 0) {\n  return [{ json: { conversationId: conversations[0].json.id, isNew: false, ...extracted } }];\n}\n\n// Will create in next node\nreturn [{ json: { conversationId: null, isNew: true, ...extracted } }];"
+      }
+    },
+    {
+      "id": "load-history",
+      "name": "Load Conversation History",
+      "type": "n8n-nodes-base.supabase",
+      "position": [800, 0],
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "messages",
+        "filterType": "manual",
+        "filters": {
+          "conditions": [
+            { "keyName": "conversation_id", "keyValue": "={{ $json.conversationId }}" }
+          ]
+        },
+        "sort": { "field": "created_at", "direction": "asc" },
+        "limit": 15,
+        "notes": "Load last 15 messages for context window"
+      }
+    },
+    {
+      "id": "load-system-prompt",
+      "name": "Load AI Employee Config",
+      "type": "n8n-nodes-base.supabase",
+      "position": [800, 200],
+      "parameters": {
+        "operation": "getAll",
+        "tableId": "ai_employees",
+        "filterType": "manual",
+        "filters": {
+          "conditions": [
+            { "keyName": "client_id", "keyValue": "={{ $json.clientId }}" },
+            { "keyName": "is_active", "keyValue": "true" }
+          ]
+        },
+        "limit": 1
+      }
+    },
+    {
+      "id": "build-openai-messages",
+      "name": "Build OpenAI Message Array",
+      "type": "n8n-nodes-base.code",
+      "position": [1000, 0],
+      "parameters": {
+        "jsCode": "const history = $('Load Conversation History').all();\nconst aiConfig = $('Load AI Employee Config').first().json;\nconst current = $('upsert-conversation').first().json;\n\nconst systemPrompt = aiConfig.system_prompt || 'You are a helpful assistant.';\n\n// Build messages array for OpenAI\nconst messages = [\n  { role: 'system', content: systemPrompt }\n];\n\n// Add conversation history\nhistory.forEach(msg => {\n  messages.push({\n    role: msg.json.role,\n    content: msg.json.content\n  });\n});\n\n// Add current user message\nmessages.push({\n  role: 'user',\n  content: current.messageText\n});\n\nreturn [{ json: { messages, ...current, aiEmployeeId: aiConfig.id } }];"
+      }
+    },
+    {
+      "id": "call-openai",
+      "name": "Call OpenAI GPT-4o",
+      "type": "n8n-nodes-base.openAi",
+      "position": [1200, 0],
+      "parameters": {
+        "resource": "chat",
+        "operation": "complete",
+        "model": "gpt-4o",
+        "messages": "={{ $json.messages }}",
+        "options": {
+          "temperature": 0.7,
+          "maxTokens": 300
+        },
+        "notes": "Uses your OpenAI credential set in n8n. Keep temperature at 0.7 for natural responses."
+      }
+    },
+    {
+      "id": "extract-ai-response",
+      "name": "Extract AI Response",
+      "type": "n8n-nodes-base.code",
+      "position": [1400, 0],
+      "parameters": {
+        "jsCode": "const openaiResponse = $input.first().json;\nconst aiMessage = openaiResponse.choices?.[0]?.message?.content || 'Sorry, I had trouble responding. Please try again!';\nconst tokensUsed = openaiResponse.usage?.total_tokens || 0;\nconst prev = $('Build OpenAI Message Array').first().json;\n\nreturn [{ json: { ...prev, aiMessage, tokensUsed } }];"
+      }
+    },
+    {
+      "id": "save-messages",
+      "name": "Save Messages to DB",
+      "type": "n8n-nodes-base.code",
+      "position": [1600, 0],
+      "parameters": {
+        "jsCode": "// This node triggers two Supabase inserts via HTTP\n// In practice, use two separate Supabase nodes\nconst data = $input.first().json;\nreturn [{ json: data }];"
+      }
+    },
+    {
+      "id": "qualification-check",
+      "name": "Qualification Scoring",
+      "type": "n8n-nodes-base.code",
+      "position": [1800, 0],
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst fullConversationText = data.messageText.toLowerCase();\n\n// Qualification signals\nconst signals = {\n  budget: /budget|afford|cost|price|₹|lakh|crore|rupee/i.test(fullConversationText),\n  timeline: /when|soon|urgent|month|week|asap|immediately|quickly/i.test(fullConversationText),\n  decision_maker: /i (am |'m )?(the )?owner|i decide|my business|i run|i manage/i.test(fullConversationText),\n  contact_shared: /[6-9]\\d{9}/.test(fullConversationText) || /@[\\w.]+\\.[a-z]{2,}/i.test(fullConversationText),\n  booking_intent: /meet|call|visit|demo|appointment|book|schedule|come|show/i.test(fullConversationText),\n  specific_product: /2bhk|3bhk|flat|villa|plot|clinic|course|package|plan/i.test(fullConversationText),\n};\n\nconst score = Object.values(signals).filter(Boolean).length;\nconst isQualified = score >= 3;\n\nreturn [{ json: { ...data, qualificationSignals: signals, qualificationScore: score, isQualified } }];"
+      }
+    },
+    {
+      "id": "qualified-branch",
+      "name": "Is Lead Qualified?",
+      "type": "n8n-nodes-base.if",
+      "position": [2000, 0],
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $json.isQualified }}", "value2": true }]
+        }
+      }
+    },
+    {
+      "id": "send-whatsapp",
+      "name": "Send WhatsApp Response",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2200, -100],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.interakt.ai/v1/public/message/",
+        "authentication": "predefinedCredentialType",
+        "headers": {
+          "entries": [
+            { "name": "Authorization", "value": "Basic {{ $env.INTERAKT_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "body": {
+          "mode": "json",
+          "jsonObject": {
+            "countryCode": "+91",
+            "phoneNumber": "={{ $json.senderPhone.replace('+91','') }}",
+            "type": "Text",
+            "data": {
+              "message": "={{ $json.aiMessage }}"
+            }
+          }
+        },
+        "notes": "Replace Interakt with your provider's send message API. For Twilio, use a different endpoint."
+      }
+    },
+    {
+      "id": "push-to-crm",
+      "name": "Push Qualified Lead to CRM",
+      "type": "n8n-nodes-base.googleSheets",
+      "position": [2200, 100],
+      "parameters": {
+        "operation": "append",
+        "spreadsheetId": "YOUR_GOOGLE_SHEET_ID",
+        "sheetName": "Qualified Leads",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Date": "={{ new Date().toLocaleDateString('en-IN') }}",
+            "Name": "={{ $json.contactName }}",
+            "Phone": "={{ $json.senderPhone }}",
+            "Score": "={{ $json.qualificationScore }}",
+            "Signals": "={{ JSON.stringify($json.qualificationSignals) }}",
+            "Last Message": "={{ $json.messageText }}"
+          }
+        },
+        "notes": "This is your simple CRM. Replace with HubSpot/Airtable node if needed."
+      }
+    }
+  ],
+  "connections": {
+    "WhatsApp Webhook": { "main": [["Extract Message Data"]] },
+    "Extract Message Data": { "main": [["Get or Create Conversation"]] },
+    "Get or Create Conversation": { "main": [["Create Conversation if New"]] },
+    "Create Conversation if New": { "main": [["Load Conversation History", "Load AI Employee Config"]] },
+    "Load Conversation History": { "main": [["Build OpenAI Message Array"]] },
+    "Load AI Employee Config": { "main": [["Build OpenAI Message Array"]] },
+    "Build OpenAI Message Array": { "main": [["Call OpenAI GPT-4o"]] },
+    "Call OpenAI GPT-4o": { "main": [["Extract AI Response"]] },
+    "Extract AI Response": { "main": [["Save Messages to DB"]] },
+    "Save Messages to DB": { "main": [["Qualification Scoring"]] },
+    "Qualification Scoring": { "main": [["Is Lead Qualified?"]] },
+    "Is Lead Qualified?": {
+      "main": [
+        ["Send WhatsApp Response", "Push Qualified Lead to CRM"],
+        ["Send WhatsApp Response"]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "notes": "SETUP CHECKLIST:\n1. Add Supabase credentials (Project URL + Service Role Key)\n2. Add OpenAI API Key credentials\n3. Add Interakt API Key as env var INTERAKT_API_KEY\n4. Replace YOUR_CLIENT_UUID_HERE with actual client ID from Supabase\n5. Replace YOUR_GOOGLE_SHEET_ID with your sheet\n6. Set webhook URL in your WhatsApp provider dashboard"
+  }
+}
